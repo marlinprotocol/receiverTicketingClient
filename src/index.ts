@@ -3,7 +3,9 @@ import { Subgraph } from './subgraph'
 import { ContractCache } from './contractCache'
 import { DB } from './db'
 import {
+  feeOverrides,
   fetchData,
+  gasLimitWithMargin,
   filterTicketData,
   increaseGasForTx,
   induceDelay,
@@ -11,7 +13,7 @@ import {
   sortAndselectOnlyConsecutiveEpoch,
   telemetryRetryDelay
 } from './helper'
-import { createUnsignedTransaction } from './transactions'
+import { createUnsignedTransaction, GAS_LIMIT_MARGIN } from './transactions'
 import { type Epoch, type TicketConfig, type DataConfig, type SelectedClusterData } from './types'
 import * as dotenv from 'dotenv'
 dotenv.config({ quiet: true })
@@ -268,14 +270,9 @@ export class Ticketing {
     const _epochs = [...Array(MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT).keys()]
       .map((a) => (lastSubmittedEpoch + a + 1).toString())
 
-    let gasPrice
+    const fees = feeOverrides(await this.provider.getFeeData(), options?.gasPrice != null ? BigInt(await options.gasPrice) : null)
 
-    if (options?.gasPrice) {
-      gasPrice = options.gasPrice
-    } else {
-      gasPrice = (await this.provider.getFeeData()).gasPrice
-    }
-
+    // highest gas limit allowed, the gas limit set is the estimate with a margin
     let gasLimit
     if (options?.gasLimit) {
       gasLimit = options.gasLimit
@@ -300,7 +297,7 @@ export class Ticketing {
         this.ticketConfig.contractAddresses.ClusterRewards,
         ticketData,
         MAX_CLUSTERS_TO_SELECT,
-        { ...options, type: 0, gasPrice, gasLimit, nonce }
+        { ...options, ...fees, gasLimit, nonce }
       )
 
       const newOperationNumber = (await this.db.getLastOperationNumber()) + 1
@@ -404,8 +401,18 @@ export class Ticketing {
   }
 
   public async bumpGas(tx: Transaction, operation: number, epochs: number[]): Promise<string> {
-    const gasPrice = (await this.provider.getFeeData()).gasPrice
-    const newTx = increaseGasForTx(tx, gasPrice, GAS_PRICE_INCREMENT)
+    // the gas estimate includes the L1 data fee, which changes, so raise the gas limit if it is now too low
+    // if the estimate fails the transaction is sent with its gas limit as before, a revert drops it
+    let gasLimit = tx.gasLimit
+    try {
+      const estimate = await this.signer.estimateGas({ to: tx.to, data: tx.data, value: tx.value })
+      const newGasLimit = gasLimitWithMargin(estimate, MAX_GAS_LIMIT, GAS_LIMIT_MARGIN)
+      if (newGasLimit > gasLimit) gasLimit = newGasLimit
+    } catch (ex) {
+      console.warn(`${(new Date()).toJSON()} Gas estimation failed for pending tx, keeping its gas limit ${gasLimit}`)
+      console.warn(ex)
+    }
+    const newTx = increaseGasForTx(tx, await this.provider.getFeeData(), GAS_PRICE_INCREMENT, gasLimit)
     const populatedTransaction = await this.signer.populateTransaction(newTx)
     const signedTx = await this.signer.signTransaction(populatedTransaction)
 
@@ -513,14 +520,9 @@ export class Ticketing {
       return 0;
     }
 
-    let gasPrice
+    const fees = feeOverrides(await this.provider.getFeeData(), options?.gasPrice != null ? BigInt(await options.gasPrice) : null)
 
-    if (options?.gasPrice) {
-      gasPrice = options.gasPrice
-    } else {
-      gasPrice = (await this.provider.getFeeData()).gasPrice
-    }
-
+    // highest gas limit allowed, the gas limit set is the estimate with a margin
     let gasLimit
     if (options?.gasLimit) {
       gasLimit = options.gasLimit
@@ -534,7 +536,7 @@ export class Ticketing {
       this.signer,
       this.ticketConfig.contractAddresses.ClusterRewards,
       ticketData,
-      { ...options, type: 0, gasPrice, gasLimit, nonce }
+      { ...options, ...fees, gasLimit, nonce }
     )
 
     const newOperationNumber = (await this.db.getLastOperationNumber()) + 1

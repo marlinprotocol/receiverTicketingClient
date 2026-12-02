@@ -1,4 +1,4 @@
-// Offline tests for the pending transaction and epoch paths of Ticketing.
+// Offline tests for the pending transaction, epoch and gas paths of Ticketing.
 // The chain, subgraph and databases are replaced by in-memory fakes, nothing is sent anywhere.
 // Run with `npm test`. Set RTC_TEST_PG_PORT (and optionally RTC_TEST_PG_HOST, RTC_TEST_PG_USER,
 // RTC_TEST_PG_PASSWORD, RTC_TEST_PG_DATABASE) to also run the DB test against a disposable Postgres.
@@ -10,7 +10,7 @@ import { FeeData, Network, Transaction, Wallet, type TransactionRequest } from '
 
 import { Ticketing } from '../src'
 import { DB } from '../src/db'
-import { fetchData, normalizeTicketData } from '../src/helper'
+import { feeOverrides, fetchData, gasLimitWithMargin, increaseGasForTx, normalizeTicketData } from '../src/helper'
 import { type Epoch, type Operation } from '../src/types'
 import fixtures from './fixtures-ethers-v5.json'
 
@@ -203,34 +203,71 @@ test('contract check fails: error is raised, nothing dropped or sent', async () 
   assert.equal(h.provider.sent.length, 0)
 })
 
-test('not mined, nothing issued: sent again at the current nonce, gas price 10% over the current one', async () => {
+test('not mined, nothing issued: sent again at the current nonce with current fees', async () => {
   const h = setup()
-  await storeOperation(h, await signedTx(h.wallet), [101, 102], 3)
+  const raw = await signedTx(h.wallet, { maxFeePerGas: 30_000_000n })
+  await storeOperation(h, raw, [101, 102], 3)
+  // base fee rose above the stored maxFeePerGas
+  h.provider.feeData = new FeeData(100_000_000n, 200_000_000n, 0n)
   h.provider.nonce = 9
   assert.equal(await checkPending(h), TRANSACTION_WAIT_TIME)
   assert.equal(h.provider.sent.length, 1)
   const resent = Transaction.from(h.provider.sent[0])
-  assert.equal(resent.type, 0)
+  assert.equal(resent.type, 2)
+  assert.equal(resent.chainId, 42161n)
   assert.equal(resent.nonce, 9)
-  assert.equal(resent.gasPrice, (BASE_FEE * 110n) / 100n)
-  assert.equal(resent.gasLimit, 4_000_000n)
+  assert.equal(resent.maxFeePerGas, 200_000_000n)
+  assert.equal(resent.maxPriorityFeePerGas, 0n)
   assert.equal(resent.data, '0x1234')
   assert.equal(resent.from, h.wallet.address)
+  // stored operation replaced by the new transaction, same operation number and epochs
   assert.deepEqual(h.db.operations.map((o) => [o.operation, o.epoch, o.data]).sort(), [[3, 101, h.provider.sent[0]], [3, 102, h.provider.sent[0]]])
 })
 
-test('legacy transaction stored by the ethers v5 client: read, checked and sent again', async () => {
+test('not mined, fees unchanged: max fee raised by GAS_PRICE_INCREMENT over the stored one', async () => {
+  const h = setup()
+  await storeOperation(h, await signedTx(h.wallet), [101])
+  assert.equal(await checkPending(h), TRANSACTION_WAIT_TIME)
+  const resent = Transaction.from(h.provider.sent[0])
+  assert.equal(resent.maxFeePerGas, (2n * BASE_FEE * 110n) / 100n)
+})
+
+test('not mined: gas limit raised when the new estimate with margin is higher', async () => {
+  const h = setup()
+  await storeOperation(h, await signedTx(h.wallet, { gasLimit: 3_000_000n }), [101])
+  h.provider.estimate = 3_500_000n
+  await checkPending(h)
+  assert.equal(Transaction.from(h.provider.sent[0]).gasLimit, 4_550_000n)
+})
+
+test('not mined, estimate fails: sent again with its stored gas limit', async () => {
+  const h = setup()
+  await storeOperation(h, await signedTx(h.wallet, { gasLimit: 3_000_000n }), [101])
+  h.provider.estimate = Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION' })
+  await checkPending(h)
+  assert.equal(Transaction.from(h.provider.sent[0]).gasLimit, 3_000_000n)
+})
+
+test('legacy transaction stored by the ethers v5 client: read, checked and sent again as EIP-1559', async () => {
   const h = setup()
   const parsed = Transaction.from(fixtures.legacyRawTx)
   assert.equal(parsed.hash, fixtures.hash)
   assert.equal(parsed.from, fixtures.from)
   assert.equal(parsed.type, 0)
   assert.equal(parsed.gasPrice, BigInt(fixtures.gasPrice))
+  // the row as the v5 client stored it
   h.db.operations.push({ operation: 5, epoch: 101, hash: fixtures.hash, data: fixtures.legacyRawTx })
+  h.provider.receipts[fixtures.hash] = null
+  h.provider.feeData = new FeeData(BASE_FEE, 2n * BASE_FEE, 0n)
+  h.provider.estimate = 3_240_000n
   assert.equal(await checkPending(h), TRANSACTION_WAIT_TIME)
   const resent = Transaction.from(h.provider.sent[0])
-  assert.equal(resent.type, 0)
-  assert.equal(resent.gasPrice, (BASE_FEE * 110n) / 100n)
+  assert.equal(resent.type, 2)
+  // the current max fee, which is above the stored gas price plus 10%
+  assert.equal(resent.maxFeePerGas, 2n * BASE_FEE)
+  assert.equal(resent.maxPriorityFeePerGas, 0n)
+  assert.equal(resent.chainId, 42161n)
+  // stored gas limit of 10M is kept, it is higher than the estimate with margin
   assert.equal(resent.gasLimit, BigInt(fixtures.gasLimit))
   assert.equal(resent.data, fixtures.data)
   assert.equal(resent.to, fixtures.to)
@@ -290,7 +327,7 @@ test('manual submission, no missing epochs: local epoch moved to the subgraph ep
   assert.equal(h.provider.sent.length, 0)
 })
 
-test('manual submission, missing epochs: transaction with nonce for the missing epochs', async () => {
+test('manual submission, missing epochs: EIP-1559 transaction with nonce and estimated gas limit', async () => {
   const h = setup()
   h.db.lastEpoch = 1000
   h.subgraph.last = 1005
@@ -298,16 +335,17 @@ test('manual submission, missing epochs: transaction with nonce for the missing 
   assert.equal(await h.ticketing.submitTicketForEpochs(NETWORK_ID, 60000), TRANSACTION_WAIT_TIME)
   assert.equal(h.provider.sent.length, 1)
   const tx = Transaction.from(h.provider.sent[0])
-  assert.equal(tx.type, 0)
+  assert.equal(tx.type, 2)
   assert.equal(tx.nonce, 7)
   assert.equal(tx.chainId, 42161n)
-  assert.equal(tx.gasLimit, 10_000_000n)
-  assert.equal(tx.gasPrice, BASE_FEE)
+  assert.equal(tx.gasLimit, (3_240_000n * 130n) / 100n)
+  assert.equal(tx.maxFeePerGas, 2n * BASE_FEE)
+  assert.equal(tx.maxPriorityFeePerGas, 0n)
   assert.equal(tx.to, CLUSTER_REWARDS)
   assert.deepEqual(h.db.operations.map((o) => o.epoch).sort(), [1002, 1003])
 })
 
-test('full batch: one transaction for 96 epochs, stored before it is sent', async () => {
+test('full batch: one EIP-1559 transaction for 96 epochs, stored before it is sent', async () => {
   const h = setup()
   h.db.lastEpoch = 1000
   h.subgraph.last = 1000
@@ -316,9 +354,10 @@ test('full batch: one transaction for 96 epochs, stored before it is sent', asyn
   assert.equal(h.provider.sent.length, 1)
   const raw = h.provider.sent[0]
   const tx = Transaction.from(raw)
-  assert.equal(tx.type, 0)
-  assert.equal(tx.gasLimit, 10_000_000n)
-  assert.equal(tx.gasPrice, BASE_FEE)
+  assert.equal(tx.type, 2)
+  assert.equal(tx.gasLimit, 4_212_000n)
+  assert.equal(tx.maxFeePerGas, 2n * BASE_FEE)
+  assert.equal(tx.maxPriorityFeePerGas, 0n)
   assert.equal(h.db.operations.length, 96)
   assert.ok(h.db.operations.every((o) => o.data === raw && o.hash === tx.hash))
   assert.deepEqual([h.db.operations[0].epoch, h.db.operations[95].epoch], [1001, 1096])
@@ -335,6 +374,18 @@ test('full batch, estimate above MAX_GAS_LIMIT: nothing stored or sent', async (
   assert.equal(h.provider.sent.length, 0)
 })
 
+test('full batch with a gas price override: legacy transaction at that price', async () => {
+  const h = setup()
+  h.db.lastEpoch = 1000
+  h.subgraph.last = 1000
+  h.db.firstTicketTs = 1000 * EPOCH_LENGTH + 1
+  await h.ticketing.submitTicketForEpochs(NETWORK_ID, 60000, { gasPrice: 50_000_000n })
+  const tx = Transaction.from(h.provider.sent[0])
+  assert.equal(tx.type, 0)
+  assert.equal(tx.gasPrice, 50_000_000n)
+  assert.equal(tx.chainId, 42161n)
+})
+
 // helpers
 
 test('ticket normalisation gives the same values as the ethers v5 client', () => {
@@ -342,6 +393,20 @@ test('ticket normalisation gives the same values as the ethers v5 client', () =>
     const epoch: Epoch = { networkId: NETWORK_ID, epoch: '1', clusters: [], tickets: [...c.tickets] }
     assert.deepEqual(normalizeTicketData(epoch).tickets, c.expected)
   }
+})
+
+test('gas limit: estimate plus margin, capped, error above the cap', () => {
+  assert.equal(gasLimitWithMargin(1_000_000n, 10_000_000n, 30n), 1_300_000n)
+  assert.equal(gasLimitWithMargin(9_000_000n, 10_000_000n, 30n), 10_000_000n)
+  assert.throws(() => gasLimitWithMargin(10_000_001n, 10_000_000n, 30n), /less than expected/)
+})
+
+test('fees: EIP-1559 with zero priority fee, legacy when asked for or without EIP-1559 data', () => {
+  assert.deepEqual(feeOverrides(new FeeData(1n, 4n, 2n)), { type: 2, maxFeePerGas: 4n, maxPriorityFeePerGas: 0n })
+  assert.deepEqual(feeOverrides(new FeeData(1n, 4n, 2n), 9n), { type: 0, gasPrice: 9n })
+  assert.deepEqual(feeOverrides(new FeeData(3n, null, null)), { type: 0, gasPrice: 3n })
+  const legacy = Transaction.from(fixtures.legacyRawTx)
+  assert.deepEqual(increaseGasForTx(legacy, new FeeData(3n, null, null), 110n, 5n).gasPrice, (BigInt(fixtures.gasPrice) * 110n) / 100n)
 })
 
 test('HTTP requests time out after HTTP_TIMEOUT, including a stalled body', async () => {

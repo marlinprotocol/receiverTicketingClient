@@ -1,4 +1,4 @@
-import { type BytesLike, type Transaction, type TransactionRequest } from 'ethers'
+import { type BytesLike, type FeeData, type Transaction, type TransactionRequest } from 'ethers'
 
 import { type Epoch } from './types'
 
@@ -65,24 +65,63 @@ export function filterTicketData (epochs: Epoch[], clustersToSelect: string[][])
   return toReturn
 }
 
+// Fee fields for a new transaction. Arbitrum One charges the base fee and, since ArbOS 61, the priority fee as well.
+// The priority fee is 0, as was the tip of the legacy gas price used before. maxFeePerGas from the provider is
+// twice the current base fee, so the transaction stays valid if the base fee rises before it is included.
+// A gas price in the overrides is used as is, in a legacy transaction.
+export function feeOverrides (feeData: FeeData, gasPrice?: bigint | null): TransactionRequest {
+  if (gasPrice != null) {
+    return { type: 0, gasPrice }
+  }
+  if (feeData.maxFeePerGas == null) {
+    if (feeData.gasPrice == null) throw new Error('No fee data from provider')
+    return { type: 0, gasPrice: feeData.gasPrice }
+  }
+  return { type: 2, maxFeePerGas: feeData.maxFeePerGas, maxPriorityFeePerGas: 0n }
+}
+
+// Gas limit for a transaction: the estimate plus GAS_LIMIT_MARGIN percent, at most maxGasLimit.
+// On Arbitrum the estimate includes the L1 data fee as L2 gas, which changes with the L1 price, so the
+// margin keeps the transaction from running out of gas when it is sent later. Only gas used is charged.
+export function gasLimitWithMargin (estimate: bigint, maxGasLimit: bigint, marginPercent: bigint): bigint {
+  if (estimate > maxGasLimit) {
+    throw new Error(`${(new Date()).toJSON()} Gas limit provided (${maxGasLimit}) is less than expected (${estimate})`)
+  }
+  const withMargin = (estimate * (100n + marginPercent)) / 100n
+  return withMargin < maxGasLimit ? withMargin : maxGasLimit
+}
+
+// Transaction to send again in place of a stored transaction that is not mined. The fees are the current fees,
+// or the fees of the stored transaction increased by gasPriceIncrement percent, whichever is higher. Stored
+// transactions are legacy (gasPrice) or EIP-1559 (maxFeePerGas), both are read. The new transaction is
+// EIP-1559 unless the provider has no EIP-1559 fee data.
 export function increaseGasForTx (
   tx: Transaction,
-  gasPrice: bigint,
-  gasLimitMultiplier: bigint
+  feeData: FeeData,
+  gasPriceIncrement: bigint,
+  gasLimit: bigint
 ): TransactionRequest {
-  const newGasPrice = (gasPrice * gasLimitMultiplier) / 100n
-
+  const max = (a: bigint, b: bigint): bigint => (a > b ? a : b)
+  const oldMaxFee = tx.maxFeePerGas ?? tx.gasPrice ?? 0n
+  const bumpedMaxFee = (oldMaxFee * gasPriceIncrement) / 100n
+  const fees = feeOverrides(feeData)
   const newTx: TransactionRequest = {
-    type: 0,
     nonce: tx.nonce,
-    gasPrice: newGasPrice,
-    gasLimit: tx.gasLimit,
+    gasLimit,
     to: tx.to,
     value: tx.value,
     data: tx.data
   }
-
-  return newTx
+  if (fees.type === 0) {
+    return { ...newTx, type: 0, gasPrice: max(fees.gasPrice as bigint, bumpedMaxFee) }
+  }
+  const oldPriorityFee = tx.maxPriorityFeePerGas ?? 0n
+  return {
+    ...newTx,
+    type: 2,
+    maxFeePerGas: max(fees.maxFeePerGas as bigint, bumpedMaxFee),
+    maxPriorityFeePerGas: (oldPriorityFee * gasPriceIncrement) / 100n
+  }
 }
 
 export const induceDelay = async (ms: number = 1000): Promise<void> => {

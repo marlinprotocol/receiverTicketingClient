@@ -4,16 +4,18 @@ import { ClusterRewards__factory } from './generated/factories/ClusterRewards__f
 import type { BytesLike, ContractTransactionResponse, Overrides, Signer, TransactionRequest } from 'ethers'
 
 import { type Epoch } from './types'
-import { generateTicketBytesForEpochs } from './helper'
+import { gasLimitWithMargin, generateTicketBytesForEpochs } from './helper'
 
-// throws if the estimate is higher than the gas limit in the overrides
-const checkGasLimit = async (expectedGasLimit: bigint, overrides?: Overrides): Promise<void> => {
-  if (overrides?.gasLimit != null) {
-    const gasLimit = BigInt(await overrides.gasLimit)
-    if (expectedGasLimit > gasLimit) {
-      throw new Error(`${(new Date()).toJSON()} Gas limit provided (${gasLimit}) is less than expected (${expectedGasLimit})`)
-    }
+// percent added to the gas estimate, see gasLimitWithMargin
+export const GAS_LIMIT_MARGIN = BigInt(process.env.GAS_LIMIT_MARGIN || '30')
+
+// overrides.gasLimit is the highest gas limit allowed, the gas limit set is the estimate with a margin
+const withGasLimit = async (expectedGasLimit: bigint, overrides?: Overrides): Promise<Overrides> => {
+  if (overrides?.gasLimit == null) {
+    return { ...overrides }
   }
+  const maxGasLimit = BigInt(await overrides.gasLimit)
+  return { ...overrides, gasLimit: gasLimitWithMargin(expectedGasLimit, maxGasLimit, GAS_LIMIT_MARGIN) }
 }
 
 export const submitTicketForEpochs = async (
@@ -24,8 +26,7 @@ export const submitTicketForEpochs = async (
 ): Promise<ContractTransactionResponse> => {
   const clusterRewards: ClusterRewards = ClusterRewards__factory.connect(contractAddress, signer)
   const expectedGasLimit = await clusterRewards['issueTickets(bytes)'].estimateGas(ticketBytes)
-  await checkGasLimit(expectedGasLimit, overrides)
-  return await clusterRewards['issueTickets(bytes)'](ticketBytes, { ...overrides })
+  return await clusterRewards['issueTickets(bytes)'](ticketBytes, await withGasLimit(expectedGasLimit, overrides))
 }
 
 export const createUnsignedTransaction = {
@@ -39,8 +40,7 @@ export const createUnsignedTransaction = {
     const ticketBytes = generateTicketBytesForEpochs(ticketData, maxClustersToSelect)
     const clusterRewards: ClusterRewards = ClusterRewards__factory.connect(contractAddress, signer)
     const expectedGasLimit = await clusterRewards['issueTickets(bytes)'].estimateGas(ticketBytes)
-    await checkGasLimit(expectedGasLimit, overrides)
-    const tx = await clusterRewards['issueTickets(bytes)'].populateTransaction(ticketBytes, { ...overrides })
+    const tx = await clusterRewards['issueTickets(bytes)'].populateTransaction(ticketBytes, await withGasLimit(expectedGasLimit, overrides))
     // fills chain id and transaction type for signing
     return await signer.populateTransaction(tx)
   },
@@ -55,10 +55,12 @@ export const createUnsignedTransaction = {
     const tickets = ticketData.map(e => e.tickets);
     const clusterRewards: ClusterRewards = ClusterRewards__factory.connect(contractAddress, signer)
     const expectedGasLimit = await clusterRewards['issueTickets(bytes32,uint24[],uint16[][])'].estimateGas(networkId, epochs, tickets)
-    await checkGasLimit(expectedGasLimit, overrides)
-    const tx = await clusterRewards['issueTickets(bytes32,uint24[],uint16[][])'].populateTransaction(networkId, epochs, tickets, {
-      ...overrides
-    })
+    const tx = await clusterRewards['issueTickets(bytes32,uint24[],uint16[][])'].populateTransaction(
+      networkId,
+      epochs,
+      tickets,
+      await withGasLimit(expectedGasLimit, overrides)
+    )
     // fills chain id and transaction type for signing
     return await signer.populateTransaction(tx)
   }
