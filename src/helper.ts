@@ -1,16 +1,20 @@
-import { type UnsignedTransaction, type BigNumberish, BigNumber, type Transaction, type BytesLike, utils } from 'ethers'
-import fetch from 'node-fetch'
+import { type BytesLike, type Transaction, type TransactionRequest } from 'ethers'
 
 import { type Epoch } from './types'
 
-const twoE16 = (BigNumber.from(2).pow(16)).sub(1)
-const tenE36 = BigNumber.from(10).pow(36)
+const twoE16 = 2n ** 16n - 1n
+const tenE36 = 10n ** 36n
 
 export async function fetchData (requestData: any): Promise<any> {
   // time in ms after which a http request (subgraph, telemetry) is given up, it covers the response body as well
   // without it a hung connection blocks the caller forever
-  const timeout = BigNumber.from(process.env.HTTP_TIMEOUT || '30000').toNumber()
-  const data = await fetch(requestData.url, { headers: requestData.headers, method: requestData.method, body: requestData.body, timeout })
+  const timeout = parseInt(process.env.HTTP_TIMEOUT || '30000')
+  const data = await fetch(requestData.url, {
+    headers: requestData.headers,
+    method: requestData.method,
+    body: requestData.body,
+    signal: AbortSignal.timeout(timeout)
+  })
   return data
 }
 
@@ -63,12 +67,13 @@ export function filterTicketData (epochs: Epoch[], clustersToSelect: string[][])
 
 export function increaseGasForTx (
   tx: Transaction,
-  gasPrice: BigNumberish,
-  gasLimitMultiplier: BigNumberish
-): UnsignedTransaction {
-  const newGasPrice = BigNumber.from(gasPrice).mul(gasLimitMultiplier).div(100)
+  gasPrice: bigint,
+  gasLimitMultiplier: bigint
+): TransactionRequest {
+  const newGasPrice = (gasPrice * gasLimitMultiplier) / 100n
 
-  const newTx = {
+  const newTx: TransactionRequest = {
+    type: 0,
     nonce: tx.nonce,
     gasPrice: newGasPrice,
     gasLimit: tx.gasLimit,
@@ -95,25 +100,25 @@ export const telemetryRetryDelay = (failures: number, intervalMs: number): numbe
 }
 
 export const normalizeTicketData = (epoch: Epoch): Epoch => {
-  let total = epoch.tickets.reduce((total, current) => total.add(current), BigNumber.from(0))
+  let total = epoch.tickets.reduce((total, current) => total + BigInt(current), 0n)
 
-  if(total.eq(0)) {
-    epoch.tickets = epoch.tickets.map(e => "1");
-    total = BigNumber.from(epoch.tickets.length);
+  if(total === 0n) {
+    epoch.tickets = epoch.tickets.map(() => "1");
+    total = BigInt(epoch.tickets.length);
   }
 
   // multiplely the scale by large number and divide at end to reduce the precision loss
-  let scale = twoE16.mul(tenE36).div(total)
+  const scale = (twoE16 * tenE36) / total
 
-  const tickets: BigNumber[] = epoch.tickets.map((a) => scale.mul(a)).map((a) => a.div(tenE36))
-  const sum = tickets.reduce((prev, current) => prev.add(current), BigNumber.from(0))
-  const diff = twoE16.sub(sum)
+  const tickets: bigint[] = epoch.tickets.map((a) => scale * BigInt(a)).map((a) => a / tenE36)
+  const sum = tickets.reduce((prev, current) => prev + current, 0n)
+  const diff = twoE16 - sum
 
-  tickets[0] = tickets[0].add(diff)
+  tickets[0] = tickets[0] + diff
 
-  const updatedSum = tickets.reduce((prev, current) => prev.add(current), BigNumber.from(0))
+  const updatedSum = tickets.reduce((prev, current) => prev + current, 0n)
 
-  if (!updatedSum.eq(twoE16)) {
+  if (updatedSum !== twoE16) {
     throw new Error('Failed ticker normalisation')
   }
 
@@ -128,7 +133,7 @@ export const sortAndselectOnlyConsecutiveEpoch = (ticketData: Epoch[]): Epoch[] 
   if (ticketData.length <= 1) {
     return ticketData
   }
-  ticketData = ticketData.sort((a, b) => BigNumber.from(a.epoch).sub(BigNumber.from(b.epoch)).toNumber()) // sort the ticket data in ascending order of epochs
+  ticketData = ticketData.sort((a, b) => parseInt(a.epoch) - parseInt(b.epoch)) // sort the ticket data in ascending order of epochs
 
   const startEpoch = ticketData[0]
 
@@ -140,7 +145,7 @@ export const sortAndselectOnlyConsecutiveEpoch = (ticketData: Epoch[]): Epoch[] 
     const currentEpoch = element.epoch
     const lastEpoch = toReturn[toReturn.length - 1].epoch
 
-    if (BigNumber.from(lastEpoch).add(1).eq(BigNumber.from(currentEpoch))) {
+    if (parseInt(lastEpoch) + 1 === parseInt(currentEpoch)) {
       toReturn.push(element)
     } else {
       break
@@ -154,7 +159,7 @@ export const generateTicketBytesForEpochs = (ticketData: Epoch[], maxClustersToS
   // Ticket Structure
   // |--NetworkId(256 bits)--|--FromEpoch(32 bits)--|--N*Ticket(16 bits)--|
   const networkId = ticketData[0].networkId
-  const startEpoch = BigNumber.from(ticketData[0].epoch).toNumber()
+  const startEpoch = parseInt(ticketData[0].epoch)
 
   let toBytes = networkId + startEpoch.toString(16).padStart(8, '0')
 

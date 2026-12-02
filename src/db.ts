@@ -1,4 +1,4 @@
-import { utils } from 'ethers'
+import { Transaction, getAddress } from 'ethers'
 import { Pool, type PoolConfig } from 'pg'
 import { type Operation, type ClusterQueryData, type Epoch, type EpochData } from './types'
 
@@ -80,7 +80,7 @@ export class DB {
   } 
 
   public async savePendingTransaction (operation: number, epoch: number, rawTx: string): Promise<void> {
-    const tx = utils.parseTransaction(rawTx)
+    const tx = Transaction.from(rawTx)
     await this.receiverPool.query(getInsertString(operation, epoch, tx.hash, rawTx, this.receiver))
   }
 
@@ -136,7 +136,7 @@ export class DB {
 
 const getReceiptQueryString = (startTime: number, endTime: number, selectedClusters: string[]): string => {
   selectedClusters = selectedClusters.map(e => e.toLowerCase());
-  const clusterList: string = "'"+[...selectedClusters, ...selectedClusters.map(e => utils.getAddress(e))].join("','")+"'"
+  const clusterList: string = "'"+[...selectedClusters, ...selectedClusters.map(e => getAddress(e))].join("','")+"'"
   return `
     SELECT rank_filter.cluster, COUNT(*) FROM (
         SELECT msg_recvs.message_id, msg_recvs.cluster, min(msg_recvs.ts) as send_min,

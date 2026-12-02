@@ -1,28 +1,30 @@
 import { type ClusterRewards } from './generated/ClusterRewards'
-import { ClusterRewards__factory } from './generated/factory/ClusterRewards__factory'
+import { ClusterRewards__factory } from './generated/factories/ClusterRewards__factory'
 
-import type { BytesLike, ContractTransaction, Overrides, PopulatedTransaction, Signer } from 'ethers'
+import type { BytesLike, ContractTransactionResponse, Overrides, Signer, TransactionRequest } from 'ethers'
 
-import { type PromiseOrValue } from './generated/common'
 import { type Epoch } from './types'
 import { generateTicketBytesForEpochs } from './helper'
+
+// throws if the estimate is higher than the gas limit in the overrides
+const checkGasLimit = async (expectedGasLimit: bigint, overrides?: Overrides): Promise<void> => {
+  if (overrides?.gasLimit != null) {
+    const gasLimit = BigInt(await overrides.gasLimit)
+    if (expectedGasLimit > gasLimit) {
+      throw new Error(`${(new Date()).toJSON()} Gas limit provided (${gasLimit}) is less than expected (${expectedGasLimit})`)
+    }
+  }
+}
 
 export const submitTicketForEpochs = async (
   signer: Signer,
   contractAddress: string,
-  ticketBytes: PromiseOrValue<BytesLike>,
+  ticketBytes: BytesLike,
   overrides?: Overrides
-): Promise<ContractTransaction> => {
+): Promise<ContractTransactionResponse> => {
   const clusterRewards: ClusterRewards = ClusterRewards__factory.connect(contractAddress, signer)
-  const expectedGasLimit = await clusterRewards.estimateGas['issueTickets(bytes)'](ticketBytes)
-  if(overrides?.gasLimit) {
-    if(overrides.gasLimit instanceof Promise) {
-      overrides.gasLimit = await overrides.gasLimit
-    }
-    if(expectedGasLimit.gt(overrides.gasLimit)) {
-      throw new Error(`${(new Date()).toJSON()} Gas limit provided (${overrides.gasLimit}) is less than expected (${expectedGasLimit})`)
-    }
-  }
+  const expectedGasLimit = await clusterRewards['issueTickets(bytes)'].estimateGas(ticketBytes)
+  await checkGasLimit(expectedGasLimit, overrides)
   return await clusterRewards['issueTickets(bytes)'](ticketBytes, { ...overrides })
 }
 
@@ -33,43 +35,31 @@ export const createUnsignedTransaction = {
     ticketData: Epoch[],
     maxClustersToSelect: number,
     overrides?: Overrides
-  ): Promise<PopulatedTransaction> => {
+  ): Promise<TransactionRequest> => {
     const ticketBytes = generateTicketBytesForEpochs(ticketData, maxClustersToSelect)
     const clusterRewards: ClusterRewards = ClusterRewards__factory.connect(contractAddress, signer)
-    const expectedGasLimit = await clusterRewards.estimateGas['issueTickets(bytes)'](ticketBytes)
-    if(overrides?.gasLimit) {
-      if(overrides.gasLimit instanceof Promise) {
-        overrides.gasLimit = await overrides.gasLimit
-      }
-      if(expectedGasLimit.gt(overrides.gasLimit)) {
-        throw new Error(`${(new Date()).toJSON()} Gas limit provided (${overrides.gasLimit}) is less than expected (${expectedGasLimit})`)
-      }
-    }
-    return await clusterRewards.populateTransaction['issueTickets(bytes)'](ticketBytes, {
-      ...overrides
-    })
+    const expectedGasLimit = await clusterRewards['issueTickets(bytes)'].estimateGas(ticketBytes)
+    await checkGasLimit(expectedGasLimit, overrides)
+    const tx = await clusterRewards['issueTickets(bytes)'].populateTransaction(ticketBytes, { ...overrides })
+    // fills chain id and transaction type for signing
+    return await signer.populateTransaction(tx)
   },
   submitTicketForAdhocEpochs: async (
     signer: Signer,
     contractAddress: string,
     ticketData: Epoch[],
     overrides?: Overrides
-  ): Promise<PopulatedTransaction> => {
+  ): Promise<TransactionRequest> => {
     const networkId = ticketData[0].networkId;
     const epochs = ticketData.map(e => e.epoch);
     const tickets = ticketData.map(e => e.tickets);
     const clusterRewards: ClusterRewards = ClusterRewards__factory.connect(contractAddress, signer)
-    const expectedGasLimit = await clusterRewards.estimateGas['issueTickets(bytes32,uint24[],uint16[][])'](networkId, epochs, tickets)
-    if(overrides?.gasLimit) {
-      if(overrides.gasLimit instanceof Promise) {
-        overrides.gasLimit = await overrides.gasLimit
-      }
-      if(expectedGasLimit.gt(overrides.gasLimit)) {
-        throw new Error(`${(new Date()).toJSON()} Gas limit provided (${overrides.gasLimit}) is less than expected (${expectedGasLimit})`)
-      }
-    }
-    return await clusterRewards.populateTransaction['issueTickets(bytes32,uint24[],uint16[][])'](networkId, epochs, tickets, {
+    const expectedGasLimit = await clusterRewards['issueTickets(bytes32,uint24[],uint16[][])'].estimateGas(networkId, epochs, tickets)
+    await checkGasLimit(expectedGasLimit, overrides)
+    const tx = await clusterRewards['issueTickets(bytes32,uint24[],uint16[][])'].populateTransaction(networkId, epochs, tickets, {
       ...overrides
     })
+    // fills chain id and transaction type for signing
+    return await signer.populateTransaction(tx)
   }
 }

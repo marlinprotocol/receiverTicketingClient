@@ -1,12 +1,12 @@
-import { ReceiverStaking__factory } from './generated/factory/ReceiverStaking__factory'
+import { ReceiverStaking__factory } from './generated/factories/ReceiverStaking__factory'
 import { type ReceiverStaking } from './generated/ReceiverStaking'
 
-import { IClusterSelector__factory } from './generated/factory/IClusterSelector__factory'
+import { IClusterSelector__factory } from './generated/factories/IClusterSelector__factory'
 
-import { ClusterRewards__factory } from './generated/factory/ClusterRewards__factory'
+import { ClusterRewards__factory } from './generated/factories/ClusterRewards__factory'
 import { type ClusterRewards } from './generated/ClusterRewards'
 
-import { BigNumber, type BigNumberish, type Signer, constants } from 'ethers'
+import { type BigNumberish, type Signer, ZeroAddress } from 'ethers'
 import { type AllClusterSelectors, type ClusterSelector, type SelectedClustersListPerNetwork } from './types'
 
 export class ContractCache {
@@ -35,10 +35,10 @@ export class ContractCache {
   }
 
   public async init (): Promise<void> {
-    this.receiver = await this.receiverStaking.signerToStaker(this.signer.getAddress())
-    if(this.receiver == constants.AddressZero) throw new Error("Signer not registered");
-    this.START_TIME = (await this.receiverStaking.callStatic.START_TIME()).toNumber()
-    this.EPOCH_LENGTH = (await this.receiverStaking.callStatic.EPOCH_LENGTH()).toNumber()
+    this.receiver = await this.receiverStaking.signerToStaker(await this.signer.getAddress())
+    if(this.receiver == ZeroAddress) throw new Error("Signer not registered");
+    this.START_TIME = Number(await this.receiverStaking.START_TIME.staticCall())
+    this.EPOCH_LENGTH = Number(await this.receiverStaking.EPOCH_LENGTH.staticCall())
     this.initialized = true;
   }
 
@@ -53,8 +53,8 @@ export class ContractCache {
   public async getEpochTime (epochNumber: BigNumberish): Promise<[number, number]> {
     this.if_init()    
 
-    const epochStartTime = BigNumber.from(epochNumber).sub(1).mul(this.EPOCH_LENGTH).add(this.START_TIME).toNumber()
-    const epochEndTime = BigNumber.from(epochNumber).mul(this.EPOCH_LENGTH).add(this.START_TIME).toNumber()
+    const epochStartTime = (Number(epochNumber) - 1) * this.EPOCH_LENGTH + this.START_TIME
+    const epochEndTime = Number(epochNumber) * this.EPOCH_LENGTH + this.START_TIME
 
     return [epochStartTime, epochEndTime]
   }
@@ -71,7 +71,7 @@ export class ContractCache {
       this.selectedNodesPerNetwork[networkId] = {}
     }
 
-    epoch = BigNumber.from(epoch).toNumber()
+    epoch = Number(epoch)
 
     if (this.selectedNodesPerNetwork[networkId][epoch]) {
       return this.selectedNodesPerNetwork[networkId][epoch]
@@ -79,7 +79,7 @@ export class ContractCache {
 
     let selectedNodes: string[]
     try {
-      selectedNodes = await clusterSelector.callStatic.getClusters(epoch)
+      selectedNodes = await clusterSelector.getClusters.staticCall(epoch)
     } catch (ex) {
       const isCallException = (ex as { code?: string })?.code === 'CALL_EXCEPTION'
       const isPastEpoch = epoch < this.getEpoch(Math.floor(Date.now() / 1000))
@@ -105,7 +105,7 @@ export class ContractCache {
     }
 
     for (let index = 0; index < epochs.length; index++) {
-      const epoch = BigNumber.from(epochs[index]).toNumber()
+      const epoch = Number(epochs[index])
       if (!this.selectedNodesPerNetwork[networkId][epoch]) {
         this.selectedNodesPerNetwork[networkId][epoch] = clusters[index].map((a) => a.toLowerCase())
       }
@@ -116,13 +116,13 @@ export class ContractCache {
     this.if_init();
 
     // errors are not caught here, a failed call does not mean that tickets are not issued
-    return await this.clusterRewards.callStatic.isTicketsIssued(this.receiver, epoch)
+    return await this.clusterRewards.isTicketsIssued.staticCall(this.receiver, epoch)
   }
 
   public async getLatestEpoch (): Promise<number> {
     // TODO: try to fetch info without contract
-    const [, latestEpoch] = await this.receiverStaking.callStatic.getEpochInfo(1)
+    const [, latestEpoch] = await this.receiverStaking.getEpochInfo.staticCall(1)
 
-    return latestEpoch.toNumber()
+    return Number(latestEpoch)
   }
 }
