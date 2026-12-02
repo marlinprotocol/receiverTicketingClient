@@ -5,40 +5,48 @@
   "main": "./dist/index.js",
   "scripts": {
     "clean": "rm -rf dist",
-    "eslint": "npx eslint src --fix && npx eslint run.ts --fix",
+    "typechain": "typechain --target ethers-v6 --out-dir src/generated \"abis/*.json\"",
+    "eslint": "eslint --fix src run.ts test",
+    "lint": "eslint src run.ts test",
     "prettier": "prettier --write . && npm run eslint",
-    "build": "echo 'building'; npm run clean; sleep 1;  tsc",
-    "ts-node": "ts-node",
-    "test": "ts-node example.ts",
-    "start": "ts-node run.ts",
-    "testPopulate": "ts-node test/populateTickets.ts",
-    "release": "npm run clean && npm run build && pkg ."
+    "build": "npm run clean && tsc",
+    "test": "tsx --test test/*.test.ts",
+    "start": "tsx run.ts",
+    "testPopulate": "tsx test/populateTickets.ts",
+    "release": "npm run build && pkg ."
   },
   "bin": "dist/run.js",
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "dotenv": "^16.0.3",
-    "node-fetch": "^2.6.9",
-    "pg": "^8.8.0"
+    "dotenv": "^18.0.10",
+    "ethers": "^6.17.0",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@typescript-eslint/eslint-plugin": "^5.53.0",
-    "eslint": "^8.34.0",
-    "eslint-config-standard-with-typescript": "^34.0.0",
-    "eslint-plugin-import": "^2.27.5",
-    "eslint-plugin-n": "^15.6.1",
-    "eslint-plugin-promise": "^6.1.1",
-    "pkg": "^5.8.0",
-    "prettier": "^2.8.1",
-    "ts-node": "^10.9.1",
-    "typescript": "^4.9.5",
-    "@typechain/ethers-v5": "^10.2.0",
-    "@types/pg": "^8.6.6"
+    "@eslint/js": "^10.0.1",
+    "@typechain/ethers-v6": "^0.5.1",
+    "@types/node": "^20.19.0",
+    "@types/pg": "^8.23.1",
+    "@yao-pkg/pkg": "^6.26.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.1",
+    "tsx": "^4.23.15",
+    "typechain": "^8.3.2",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
   },
   "pkg": {
     "scripts": [
       "./dist/*.js"
     ]
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "overrides": {
+    "ws": "^8.23.1",
+    "tar": "^8.0.5"
   }
 }

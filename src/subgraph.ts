@@ -1,8 +1,7 @@
 import { fetchData } from './helper'
-import { BigNumber } from 'ethers'
 export class Subgraph {
   private readonly url: string
-  private readonly countPerQuery: number = BigNumber.from(process.env.MAX_OBJECTS_PER_SUBGRAPH_QUERY || 999).toNumber()
+  private readonly countPerQuery: number = parseInt(process.env.MAX_OBJECTS_PER_SUBGRAPH_QUERY || '999')
 
   constructor (url: string) {
     this.url = url
@@ -91,7 +90,6 @@ export class Subgraph {
 
   public async getLastSubmittedEpochForGivenAddress (address: string): Promise<any> {
     address = address.toLowerCase()
-    const allData = []
 
     const data = JSON.stringify({
       query: `{

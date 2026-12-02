@@ -1,16 +1,20 @@
-import { type UnsignedTransaction, type BigNumberish, BigNumber, type Transaction, type BytesLike, utils } from 'ethers'
-import fetch from 'node-fetch'
+import { type BytesLike, type FeeData, type Transaction, type TransactionRequest } from 'ethers'
 
 import { type Epoch } from './types'
 
-const twoE16 = (BigNumber.from(2).pow(16)).sub(1)
-const tenE36 = BigNumber.from(10).pow(36)
+const twoE16 = 2n ** 16n - 1n
+const tenE36 = 10n ** 36n
 
 export async function fetchData (requestData: any): Promise<any> {
   // time in ms after which a http request (subgraph, telemetry) is given up, it covers the response body as well
   // without it a hung connection blocks the caller forever
-  const timeout = BigNumber.from(process.env.HTTP_TIMEOUT || '30000').toNumber()
-  const data = await fetch(requestData.url, { headers: requestData.headers, method: requestData.method, body: requestData.body, timeout })
+  const timeout = parseInt(process.env.HTTP_TIMEOUT || '30000')
+  const data = await fetch(requestData.url, {
+    headers: requestData.headers,
+    method: requestData.method,
+    body: requestData.body,
+    signal: AbortSignal.timeout(timeout)
+  })
   return data
 }
 
@@ -61,23 +65,63 @@ export function filterTicketData (epochs: Epoch[], clustersToSelect: string[][])
   return toReturn
 }
 
+// Fee fields for a new transaction. Arbitrum One charges the base fee and, since ArbOS 61, the priority fee as well.
+// The priority fee is 0, as was the tip of the legacy gas price used before. maxFeePerGas from the provider is
+// twice the current base fee, so the transaction stays valid if the base fee rises before it is included.
+// A gas price in the overrides is used as is, in a legacy transaction.
+export function feeOverrides (feeData: FeeData, gasPrice?: bigint | null): TransactionRequest {
+  if (gasPrice != null) {
+    return { type: 0, gasPrice }
+  }
+  if (feeData.maxFeePerGas == null) {
+    if (feeData.gasPrice == null) throw new Error('No fee data from provider')
+    return { type: 0, gasPrice: feeData.gasPrice }
+  }
+  return { type: 2, maxFeePerGas: feeData.maxFeePerGas, maxPriorityFeePerGas: 0n }
+}
+
+// Gas limit for a transaction: the estimate plus GAS_LIMIT_MARGIN percent, at most maxGasLimit.
+// On Arbitrum the estimate includes the L1 data fee as L2 gas, which changes with the L1 price, so the
+// margin keeps the transaction from running out of gas when it is sent later. Only gas used is charged.
+export function gasLimitWithMargin (estimate: bigint, maxGasLimit: bigint, marginPercent: bigint): bigint {
+  if (estimate > maxGasLimit) {
+    throw new Error(`${(new Date()).toJSON()} Gas limit provided (${maxGasLimit}) is less than expected (${estimate})`)
+  }
+  const withMargin = (estimate * (100n + marginPercent)) / 100n
+  return withMargin < maxGasLimit ? withMargin : maxGasLimit
+}
+
+// Transaction to send again in place of a stored transaction that is not mined. The fees are the current fees,
+// or the fees of the stored transaction increased by gasPriceIncrement percent, whichever is higher. Stored
+// transactions are legacy (gasPrice) or EIP-1559 (maxFeePerGas), both are read. The new transaction is
+// EIP-1559 unless the provider has no EIP-1559 fee data.
 export function increaseGasForTx (
   tx: Transaction,
-  gasPrice: BigNumberish,
-  gasLimitMultiplier: BigNumberish
-): UnsignedTransaction {
-  const newGasPrice = BigNumber.from(gasPrice).mul(gasLimitMultiplier).div(100)
-
-  const newTx = {
+  feeData: FeeData,
+  gasPriceIncrement: bigint,
+  gasLimit: bigint
+): TransactionRequest {
+  const max = (a: bigint, b: bigint): bigint => (a > b ? a : b)
+  const oldMaxFee = tx.maxFeePerGas ?? tx.gasPrice ?? 0n
+  const bumpedMaxFee = (oldMaxFee * gasPriceIncrement) / 100n
+  const fees = feeOverrides(feeData)
+  const newTx: TransactionRequest = {
     nonce: tx.nonce,
-    gasPrice: newGasPrice,
-    gasLimit: tx.gasLimit,
+    gasLimit,
     to: tx.to,
     value: tx.value,
     data: tx.data
   }
-
-  return newTx
+  if (fees.type === 0) {
+    return { ...newTx, type: 0, gasPrice: max(fees.gasPrice as bigint, bumpedMaxFee) }
+  }
+  const oldPriorityFee = tx.maxPriorityFeePerGas ?? 0n
+  return {
+    ...newTx,
+    type: 2,
+    maxFeePerGas: max(fees.maxFeePerGas as bigint, bumpedMaxFee),
+    maxPriorityFeePerGas: (oldPriorityFee * gasPriceIncrement) / 100n
+  }
 }
 
 export const induceDelay = async (ms: number = 1000): Promise<void> => {
@@ -95,25 +139,25 @@ export const telemetryRetryDelay = (failures: number, intervalMs: number): numbe
 }
 
 export const normalizeTicketData = (epoch: Epoch): Epoch => {
-  let total = epoch.tickets.reduce((total, current) => total.add(current), BigNumber.from(0))
+  let total = epoch.tickets.reduce((total, current) => total + BigInt(current), 0n)
 
-  if(total.eq(0)) {
-    epoch.tickets = epoch.tickets.map(e => "1");
-    total = BigNumber.from(epoch.tickets.length);
+  if(total === 0n) {
+    epoch.tickets = epoch.tickets.map(() => "1");
+    total = BigInt(epoch.tickets.length);
   }
 
   // multiplely the scale by large number and divide at end to reduce the precision loss
-  let scale = twoE16.mul(tenE36).div(total)
+  const scale = (twoE16 * tenE36) / total
 
-  const tickets: BigNumber[] = epoch.tickets.map((a) => scale.mul(a)).map((a) => a.div(tenE36))
-  const sum = tickets.reduce((prev, current) => prev.add(current), BigNumber.from(0))
-  const diff = twoE16.sub(sum)
+  const tickets: bigint[] = epoch.tickets.map((a) => scale * BigInt(a)).map((a) => a / tenE36)
+  const sum = tickets.reduce((prev, current) => prev + current, 0n)
+  const diff = twoE16 - sum
 
-  tickets[0] = tickets[0].add(diff)
+  tickets[0] = tickets[0] + diff
 
-  const updatedSum = tickets.reduce((prev, current) => prev.add(current), BigNumber.from(0))
+  const updatedSum = tickets.reduce((prev, current) => prev + current, 0n)
 
-  if (!updatedSum.eq(twoE16)) {
+  if (updatedSum !== twoE16) {
     throw new Error('Failed ticker normalisation')
   }
 
@@ -128,7 +172,7 @@ export const sortAndselectOnlyConsecutiveEpoch = (ticketData: Epoch[]): Epoch[] 
   if (ticketData.length <= 1) {
     return ticketData
   }
-  ticketData = ticketData.sort((a, b) => BigNumber.from(a.epoch).sub(BigNumber.from(b.epoch)).toNumber()) // sort the ticket data in ascending order of epochs
+  ticketData = ticketData.sort((a, b) => parseInt(a.epoch) - parseInt(b.epoch)) // sort the ticket data in ascending order of epochs
 
   const startEpoch = ticketData[0]
 
@@ -140,7 +184,7 @@ export const sortAndselectOnlyConsecutiveEpoch = (ticketData: Epoch[]): Epoch[] 
     const currentEpoch = element.epoch
     const lastEpoch = toReturn[toReturn.length - 1].epoch
 
-    if (BigNumber.from(lastEpoch).add(1).eq(BigNumber.from(currentEpoch))) {
+    if (parseInt(lastEpoch) + 1 === parseInt(currentEpoch)) {
       toReturn.push(element)
     } else {
       break
@@ -154,7 +198,7 @@ export const generateTicketBytesForEpochs = (ticketData: Epoch[], maxClustersToS
   // Ticket Structure
   // |--NetworkId(256 bits)--|--FromEpoch(32 bits)--|--N*Ticket(16 bits)--|
   const networkId = ticketData[0].networkId
-  const startEpoch = BigNumber.from(ticketData[0].epoch).toNumber()
+  const startEpoch = parseInt(ticketData[0].epoch)
 
   let toBytes = networkId + startEpoch.toString(16).padStart(8, '0')
 

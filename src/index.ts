@@ -1,9 +1,11 @@
-import { type Overrides, type Signer, utils, BigNumber } from 'ethers'
+import { type Overrides, type Provider, type Signer, Transaction } from 'ethers'
 import { Subgraph } from './subgraph'
 import { ContractCache } from './contractCache'
 import { DB } from './db'
 import {
+  feeOverrides,
   fetchData,
+  gasLimitWithMargin,
   filterTicketData,
   increaseGasForTx,
   induceDelay,
@@ -11,23 +13,23 @@ import {
   sortAndselectOnlyConsecutiveEpoch,
   telemetryRetryDelay
 } from './helper'
-import { createUnsignedTransaction } from './transactions'
+import { createUnsignedTransaction, GAS_LIMIT_MARGIN } from './transactions'
 import { type Epoch, type TicketConfig, type DataConfig, type SelectedClusterData } from './types'
 import * as dotenv from 'dotenv'
-dotenv.config()
+dotenv.config({ quiet: true })
 
-const MAX_GAS_LIMIT = BigNumber.from(process.env.MAX_GAS_LIMIT || '10000000')
-const GAS_PRICE_INCREMENT = BigNumber.from(process.env.GAS_PRICE_INCREMENT || '110')
-const MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT = BigNumber.from(process.env.MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT || 96).toNumber()
-const TRANSACTION_WAIT_TIME = BigNumber.from(process.env.TRANSACTION_WAIT_TIME || '1200000').toNumber()
-const MAX_CLUSTERS_TO_SELECT = BigNumber.from(process.env.MAX_CLUSTERS_TO_SELECT || '5').toNumber()
-const BATCH_TIME = BigNumber.from(process.env.BATCH_TIME || 4*60*60*1000+'').toNumber()
-const START_EPOCH = BigNumber.from(process.env.START_EPOCH || 3168+'').toNumber()
+const MAX_GAS_LIMIT = BigInt(process.env.MAX_GAS_LIMIT || '10000000')
+const GAS_PRICE_INCREMENT = BigInt(process.env.GAS_PRICE_INCREMENT || '110')
+const MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT = Number(process.env.MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT || 96)
+const TRANSACTION_WAIT_TIME = Number(process.env.TRANSACTION_WAIT_TIME || '1200000')
+const MAX_CLUSTERS_TO_SELECT = Number(process.env.MAX_CLUSTERS_TO_SELECT || '5')
+const BATCH_TIME = Number(process.env.BATCH_TIME || 4*60*60*1000+'')
+const START_EPOCH = Number(process.env.START_EPOCH || 3168+'')
 
 //telemetry vars
 const TELEMETRY_URL = process.env.TELEMETRY_URL;
-const TELEMETRY_DATA_LENGTH = BigNumber.from(process.env.TELEMETRY_DATA_LENGTH || 24*60*60+'').toNumber();
-const TELEMETRY_INTERVAL = BigNumber.from(process.env.TELEMETRY_INTERVAL || '900').toNumber();
+const TELEMETRY_DATA_LENGTH = Number(process.env.TELEMETRY_DATA_LENGTH || 24*60*60+'');
+const TELEMETRY_INTERVAL = Number(process.env.TELEMETRY_INTERVAL || '900');
 
 export class Ticketing {
   private readonly dataConfig: DataConfig
@@ -43,6 +45,11 @@ export class Ticketing {
     this.signer = signer
     this.initialized = false
     this.subgraph = new Subgraph(config.subgraphUrl)
+  }
+
+  private get provider (): Provider {
+    if (this.signer.provider == null) throw new Error('Signer has no provider')
+    return this.signer.provider
   }
 
   // Init functions start
@@ -130,7 +137,7 @@ export class Ticketing {
   public async telemetryJob(networkId: string): Promise<void> {
     this.if_init();
     let failures = 0;
-    while(true && TELEMETRY_URL) {
+    while(TELEMETRY_URL) {
       try {
         await this.submitTelemetry(networkId);
         failures = 0;
@@ -149,7 +156,7 @@ export class Ticketing {
     console.log(`${(new Date()).toJSON()} generating Telemetry for last ${TELEMETRY_DATA_LENGTH} seconds`);
     const firstEpoch = (await this.contractCache.getEpoch(Date.now()/1000-TELEMETRY_DATA_LENGTH)) - 1;
     const epochLength = await this.contractCache.EPOCH_LENGTH;
-    let epochs = [...Array(TELEMETRY_DATA_LENGTH/epochLength).keys()].map((a) => (firstEpoch+a).toString());
+    const epochs = [...Array(TELEMETRY_DATA_LENGTH/epochLength).keys()].map((a) => (firstEpoch+a).toString());
     const epochData = await this.fetchSelectedTicketData(networkId, epochs);
     
     const options = {
@@ -163,7 +170,7 @@ export class Ticketing {
       console.log(`${(new Date()).toJSON()} Telemetry submitted for last ${TELEMETRY_DATA_LENGTH} seconds`);
     } catch(e) {
       console.error(e);
-      throw new Error('Error while pushing telemetry')
+      throw new Error('Error while pushing telemetry', { cause: e })
     }
   }
   // telemetry ends
@@ -199,7 +206,7 @@ export class Ticketing {
     }
     console.log(`${(new Date()).toJSON()} All pending transactions processed`);
 
-    let lastSubmittedEpochLocal = await this.lastSubmitedEpochAsPerLocalDb()
+    const lastSubmittedEpochLocal = await this.lastSubmitedEpochAsPerLocalDb()
     // TicketsIssued is emitted with msg.sender, which is the signer, not the staker
     let lastSubmittedEpoch: number
     try {
@@ -252,7 +259,7 @@ export class Ticketing {
     }
 
     // and send txs till last submitted epoch is less than one day olds
-    let currentEpoch = await this.contractCache.getLatestEpoch();
+    const currentEpoch = await this.contractCache.getLatestEpoch();
     console.log(`${(new Date()).toJSON()} Current epoch is ${currentEpoch}`)
     if(currentEpoch - lastSubmittedEpoch < MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT + 2) { // +2 ensure only past epochs get tickets
       console.log(`${(new Date()).toJSON()} Waiting to reach ${MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT} epochs before bundling tickets`)
@@ -260,17 +267,12 @@ export class Ticketing {
     };
 
     console.log(`${(new Date()).toJSON()} Generating tickets for ${MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT} starting ${lastSubmittedEpoch+1} to ${lastSubmittedEpoch+MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT}`)
-    let _epochs = [...Array(MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT).keys()]
+    const _epochs = [...Array(MAX_EPOCHS_PER_TRANSACTION_TO_SUBMIT).keys()]
       .map((a) => (lastSubmittedEpoch + a + 1).toString())
 
-    let gasPrice
+    const fees = feeOverrides(await this.provider.getFeeData(), options?.gasPrice != null ? BigInt(await options.gasPrice) : null)
 
-    if (options?.gasPrice) {
-      gasPrice = options.gasPrice
-    } else {
-      gasPrice = await this.signer.getGasPrice()
-    }
-
+    // highest gas limit allowed, the gas limit set is the estimate with a margin
     let gasLimit
     if (options?.gasLimit) {
       gasLimit = options.gasLimit
@@ -286,7 +288,7 @@ export class Ticketing {
     // select epochs that have atleast one cluster present, then normalize the data
     ticketData = ticketData.map((a) => normalizeTicketData(a))
     ticketData = sortAndselectOnlyConsecutiveEpoch(ticketData)
-    const nonce = await this.signer.getTransactionCount();
+    const nonce = await this.signer.getNonce();
 
     // if no epoch is there, then we job will be paused for some time
     if (ticketData.length > 0) {
@@ -295,12 +297,10 @@ export class Ticketing {
         this.ticketConfig.contractAddresses.ClusterRewards,
         ticketData,
         MAX_CLUSTERS_TO_SELECT,
-        { ...options, gasPrice, gasLimit, nonce }
+        { ...options, ...fees, gasLimit, nonce }
       )
 
-      const newOperationNumber = BigNumber.from(await this.db.getLastOperationNumber())
-        .add(1)
-        .toNumber()
+      const newOperationNumber = (await this.db.getLastOperationNumber()) + 1
 
       const signedTx = await this.signer.signTransaction(transaction)
       for (let index = 0; index < ticketData.length; index++) {
@@ -309,7 +309,7 @@ export class Ticketing {
         await this.db.savePendingTransaction(newOperationNumber, parseInt(element.epoch), signedTx)
       }
       // gas estimation above fails if tickets for any of these epochs are already issued
-      await this.signer.provider.sendTransaction(signedTx)
+      await this.provider.broadcastTransaction(signedTx)
       console.log(`${(new Date()).toJSON()} First ticket found at `);
       return TRANSACTION_WAIT_TIME
     } else {
@@ -333,8 +333,8 @@ export class Ticketing {
 
     // check if last operation is complete
     const pendingTx = lastOperationData[0].data
-    const tx = utils.parseTransaction(pendingTx)
-    const receipt = await this.signer.provider.getTransactionReceipt(tx.hash)
+    const tx = Transaction.from(pendingTx)
+    const receipt = await this.provider.getTransactionReceipt(tx.hash)
 
     if (receipt?.status) {
       console.log(`${(new Date()).toJSON()} Last transaction successful`);
@@ -386,27 +386,37 @@ export class Ticketing {
     console.log(`${(new Date()).toJSON()} Transaction is not mined, retrying`)
     
     // update tx nonce in case prev tx failed
-    tx.nonce = await this.signer.getTransactionCount();
+    tx.nonce = await this.signer.getNonce();
     // this means transaction is unmined and it's gas price can be increased
     const signedTx = await this.bumpGas(tx, lastOperationData[0].operation, lastOperationData.map(e => e.epoch));
     console.log(`${(new Date()).toJSON()} Gas bumped for tx`)
 
     // // un-comment this to see how the transaction is constructed
-    // await this.signer.sendTransaction(utils.parseTransaction(signedTx))
+    // await this.signer.sendTransaction(Transaction.from(signedTx))
 
-    await this.signer.provider.sendTransaction(signedTx)
+    await this.provider.broadcastTransaction(signedTx)
     console.log(`${(new Date()).toJSON()} Transaction resubmitted with higher gas price`);
 
     return TRANSACTION_WAIT_TIME
   }
 
-  public async bumpGas(tx, operation, epochs: number[]): Promise<string> {
-    const gasPrice = await this.signer.getGasPrice()
-    const newTx = increaseGasForTx(tx, gasPrice, GAS_PRICE_INCREMENT)
+  public async bumpGas(tx: Transaction, operation: number, epochs: number[]): Promise<string> {
+    // the gas estimate includes the L1 data fee, which changes, so raise the gas limit if it is now too low
+    // if the estimate fails the transaction is sent with its gas limit as before, a revert drops it
+    let gasLimit = tx.gasLimit
+    try {
+      const estimate = await this.signer.estimateGas({ to: tx.to, data: tx.data, value: tx.value })
+      const newGasLimit = gasLimitWithMargin(estimate, MAX_GAS_LIMIT, GAS_LIMIT_MARGIN)
+      if (newGasLimit > gasLimit) gasLimit = newGasLimit
+    } catch (ex) {
+      console.warn(`${(new Date()).toJSON()} Gas estimation failed for pending tx, keeping its gas limit ${gasLimit}`)
+      console.warn(ex)
+    }
+    const newTx = increaseGasForTx(tx, await this.provider.getFeeData(), GAS_PRICE_INCREMENT, gasLimit)
     const populatedTransaction = await this.signer.populateTransaction(newTx)
     const signedTx = await this.signer.signTransaction(populatedTransaction)
 
-    // console.log({ signedTx: utils.parseTransaction(signedTx) })
+    // console.log({ signedTx: Transaction.from(signedTx) })
     // Old tx related data is deleted
     await this.db.deleteOperation(operation)
 
@@ -510,14 +520,9 @@ export class Ticketing {
       return 0;
     }
 
-    let gasPrice
+    const fees = feeOverrides(await this.provider.getFeeData(), options?.gasPrice != null ? BigInt(await options.gasPrice) : null)
 
-    if (options?.gasPrice) {
-      gasPrice = options.gasPrice
-    } else {
-      gasPrice = await this.signer.getGasPrice()
-    }
-
+    // highest gas limit allowed, the gas limit set is the estimate with a margin
     let gasLimit
     if (options?.gasLimit) {
       gasLimit = options.gasLimit
@@ -525,18 +530,16 @@ export class Ticketing {
       gasLimit = MAX_GAS_LIMIT
     }
 
-    const nonce = await this.signer.getTransactionCount();
+    const nonce = await this.signer.getNonce();
 
     const transaction = await createUnsignedTransaction.submitTicketForAdhocEpochs(
       this.signer,
       this.ticketConfig.contractAddresses.ClusterRewards,
       ticketData,
-      { ...options, gasPrice, gasLimit, nonce }
+      { ...options, ...fees, gasLimit, nonce }
     )
 
-    const newOperationNumber = BigNumber.from(await this.db.getLastOperationNumber())
-      .add(1)
-      .toNumber()
+    const newOperationNumber = (await this.db.getLastOperationNumber()) + 1
 
     const signedTx = await this.signer.signTransaction(transaction)
     for (let index = 0; index < ticketData.length; index++) {
@@ -545,7 +548,7 @@ export class Ticketing {
       await this.db.savePendingTransaction(newOperationNumber, parseInt(element.epoch), signedTx)
     }
     // gas estimation above fails if tickets for any of these epochs are already issued
-    await this.signer.provider.sendTransaction(signedTx)
+    await this.provider.broadcastTransaction(signedTx)
     return TRANSACTION_WAIT_TIME
   }
 }
