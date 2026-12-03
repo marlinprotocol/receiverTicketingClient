@@ -26,7 +26,10 @@ const paramsToCheck = [
 checkParams(paramsToCheck)
 
 // Create signer and provider for interacting with blockchain
-const provider = ethers.getDefaultProvider(process.env.ARBITRUM_RPC_URL)
+// Requests are sent one per HTTP request. ethers v6 batches up to 100 calls into one request by default,
+// and public endpoints such as arb1.arbitrum.io reject a large batch as a whole with HTTP 429.
+const RPC_BATCH_MAX_COUNT = Number(process.env.RPC_BATCH_MAX_COUNT || '1')
+const provider = new ethers.JsonRpcProvider(process.env.ARBITRUM_RPC_URL, undefined, { batchMaxCount: RPC_BATCH_MAX_COUNT })
 const privateKey = `${process.env.SIGNER_PRIVATE_KEY}`
 const signer = new ethers.Wallet(privateKey, provider)
 
